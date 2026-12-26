@@ -30,14 +30,58 @@ extern crate std;
 
 mod u256;
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    vec,
-    vec::Vec,
-};
-use core::ops::RangeFrom;
+use alloc::{collections::VecDeque, vec, vec::Vec};
 
 use self::u256::U256;
+
+trait MaskWord: Copy + Default {
+    fn rank_if_present(self, c_mask: Self) -> Option<usize>;
+}
+
+macro_rules! impl_mask_word_small {
+    ($($t:ty),+) => {
+        $(
+            impl MaskWord for $t {
+                #[inline(always)]
+                fn rank_if_present(self, c_mask: Self) -> Option<usize> {
+                    if (self & c_mask) != 0 {
+                        Some((self & c_mask.wrapping_sub(1)).count_ones() as usize)
+                    } else {
+                        None
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_mask_word_small!(u8, u16, u32, u64);
+
+impl MaskWord for u128 {
+    #[inline(always)]
+    fn rank_if_present(self, c_mask: Self) -> Option<usize> {
+        if (self & c_mask) == 0 {
+            return None;
+        }
+        let c_lo = c_mask as u64;
+        if c_lo != 0 {
+            Some(((self as u64) & c_lo.wrapping_sub(1)).count_ones() as usize)
+        } else {
+            let c_hi = (c_mask >> 64) as u64;
+            let lo = (self as u64).count_ones();
+            let hi =
+                (((self >> 64) as u64) & c_hi.wrapping_sub(1)).count_ones();
+            Some((lo + hi) as usize)
+        }
+    }
+}
+
+impl MaskWord for U256 {
+    #[inline(always)]
+    fn rank_if_present(self, c_mask: Self) -> Option<usize> {
+        U256::rank_if_present(self, c_mask)
+    }
+}
 
 #[derive(Debug, Clone)]
 #[repr(transparent)]
@@ -63,8 +107,8 @@ enum MasksByByte {
 }
 
 impl MasksByByte {
-    fn new(used_bytes: BTreeSet<u8>) -> Self {
-        match used_bytes.len() {
+    fn new(used_bytes: &[bool; 256], used_count: usize) -> Self {
+        match used_count {
             ..=8 => MasksByByte::U8(MasksByByteSized::<u8>::new(used_bytes)),
             9..=16 => {
                 MasksByByte::U16(MasksByByteSized::<u16>::new(used_bytes))
@@ -106,10 +150,11 @@ where
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct StateSpec<'a> {
-    prefix: &'a [u8],
-    index: usize,
+#[derive(Clone, Copy)]
+struct RangeSpec {
+    start: usize,
+    end: usize,
+    prefix_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -199,13 +244,19 @@ where
             return Self::default();
         }
 
-        let used_bytes = values
-            .iter()
-            .flat_map(|(k, _)| k.iter())
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let mut used_bytes = [false; 256];
+        let mut used_count = 0usize;
+        for (k, _) in &values {
+            for &b in *k {
+                let slot = &mut used_bytes[b as usize];
+                if !*slot {
+                    *slot = true;
+                    used_count += 1;
+                }
+            }
+        }
 
-        let masks = MasksByByte::new(used_bytes);
+        let masks = MasksByByte::new(&used_bytes, used_count);
 
         match masks {
             MasksByByte::U8(masks) => {
@@ -457,15 +508,12 @@ macro_rules! trie_impls {
     (_impl $int_type:ty) => {
 
         impl SearchNode<$int_type> {
+            #[inline(always)]
             fn evaluate<T>(&self, c: u8, trie: &TrieHardSized<'_, T, $int_type>) -> Option<usize> {
                 let c_mask = trie.masks.0[c as usize];
-                let mask_res = self.mask & c_mask;
-                (mask_res > 0).then(|| {
-                    let smaller_bits = mask_res - 1;
-                    let smaller_bits_mask = smaller_bits & self.mask;
-                    let index_offset = smaller_bits_mask.count_ones() as usize;
-                    self.edge_start + index_offset
-                })
+                self.mask
+                    .rank_if_present(c_mask)
+                    .map(|index_offset| self.edge_start + index_offset)
             }
         }
 
@@ -510,11 +558,12 @@ macro_rules! trie_impls {
             /// assert!(sized_trie.get_from_bytes(b"do").is_some());
             /// assert!(sized_trie.get_from_bytes(b"don't").is_none());
             /// ```
+            #[inline]
             pub fn get_from_bytes(&self, key: &[u8]) -> Option<T> {
-                let mut state = self.nodes.get(0)?;
+                let nodes = self.nodes.as_slice();
+                let mut state = nodes.first()?;
 
-                for (i, c) in key.iter().enumerate() {
-
+                for (i, &c) in key.iter().enumerate() {
                     let next_state_opt = match state {
                         TrieState::Leaf(k, value) => {
                             return (
@@ -524,15 +573,12 @@ macro_rules! trie_impls {
                         }
                         TrieState::Search(search)
                         | TrieState::SearchOrLeaf(_, _, search) => {
-                            search.evaluate(*c, self)
+                            search.evaluate(c, self)
                         }
                     };
 
-                    if let Some(next_state_index) = next_state_opt {
-                        state = &self.nodes[next_state_index];
-                    } else {
-                        return None;
-                    }
+                    let next_state_index = next_state_opt?;
+                    state = &nodes[next_state_index];
                 }
 
                 if let TrieState::Leaf(k, value)
@@ -643,80 +689,133 @@ macro_rules! trie_impls {
             ///     None
             /// );
             /// ```
+            #[inline]
             pub fn ancestor<K: AsRef<[u8]>>(
                 &self,
                 key: K,
             ) -> Option<(&[u8], T)> {
-                self.ancestor_recurse(0, key.as_ref(), self.nodes.get(0)?)
-            }
+                let key = key.as_ref();
+                let nodes = self.nodes.as_slice();
+                let mut state = nodes.first()?;
+                let mut best = None;
+                let mut i = 0;
 
-            fn ancestor_recurse(
-                &self,
-                i: usize,
-                key: &[u8],
-                state: &TrieState<'a, T, $int_type>,
-            ) -> Option<(&[u8], T)> {
-                match state {
-                    TrieState::Leaf(k, value) => {
-                        (
-                            k.len() <= key.len()
-                            && k[i..] == key[i..k.len()]
-                        ).then_some((k, *value))
-                    }
-                    TrieState::Search(search) => {
-                        let c = key.get(i)?;
-                        let next_state_index = search.evaluate(*c, self)?;
-                        self.ancestor_recurse(i + 1, key, &self.nodes[next_state_index])
-                    }
-                    TrieState::SearchOrLeaf(k, value, search) => {
-                        // lambda to enable using `?` operator
-                        let search = || {
-                            let c = key.get(i)?;
-                            let next_state_index = search.evaluate(*c, self)?;
-                            self.ancestor_recurse(i + 1, key, &self.nodes[next_state_index])
-                        };
-
-                        search().or_else(|| {
-                            (
-                                k.len() <= key.len()
-                                && k[i..] == key[i..k.len()]
-                            ).then_some((k, *value))
-                        })
+                loop {
+                    match state {
+                        TrieState::Leaf(k, value) => {
+                            if k.len() <= key.len() && k[i..] == key[i..k.len()] {
+                                return Some((*k, *value));
+                            }
+                            return best;
+                        }
+                        TrieState::Search(search) => {
+                            let Some(&c) = key.get(i) else {
+                                return best;
+                            };
+                            let Some(next_state_index) = search.evaluate(c, self) else {
+                                return best;
+                            };
+                            state = &nodes[next_state_index];
+                            i += 1;
+                        }
+                        TrieState::SearchOrLeaf(k, value, search) => {
+                            debug_assert!(k.len() == i && k[i..] == key[i..k.len()]);
+                            best = Some((*k, *value));
+                            let Some(&c) = key.get(i) else {
+                                return best;
+                            };
+                            let Some(next_state_index) = search.evaluate(c, self) else {
+                                return best;
+                            };
+                            state = &nodes[next_state_index];
+                            i += 1;
+                        }
                     }
                 }
             }
         }
 
         impl<'a, T> TrieHardSized<'a, T, $int_type> where T: 'a + Copy {
-            fn new(masks: MasksByByteSized<$int_type>, values: Vec<(&'a [u8], T)>) -> Self {
-                let values = values.into_iter().collect::<Vec<_>>();
-                let sorted = values
-                    .iter()
-                    .map(|(k, v)| (*k, *v))
-                    .collect::<BTreeMap<_, _>>();
+            fn new(masks: MasksByByteSized<$int_type>, mut values: Vec<(&'a [u8], T)>) -> Self {
+                values.sort_by_key(|&(k, _)| k);
+                let mut write = 0usize;
+                for read in 0..values.len() {
+                    if read + 1 < values.len() && values[read].0 == values[read + 1].0 {
+                        continue;
+                    }
+                    values[write] = values[read];
+                    write += 1;
+                }
+                values.truncate(write);
 
-                let mut nodes = Vec::new();
-                let mut next_index = 1;
+                let sorted = values.as_slice();
+                let mut nodes = Vec::with_capacity(sorted.len());
+                let mut next_index = 1usize;
 
-                let root_state_spec = StateSpec {
-                    prefix: &[],
-                    index: 0,
-                };
+                let mut spec_queue = VecDeque::with_capacity(sorted.len().min(64));
+                spec_queue.push_back(RangeSpec {
+                    start: 0,
+                    end: sorted.len(),
+                    prefix_len: 0,
+                });
 
-                let mut spec_queue = VecDeque::new();
-                spec_queue.push_back(root_state_spec);
+                while let Some(RangeSpec { start, end, prefix_len }) = spec_queue.pop_front() {
+                    if end - start == 1 {
+                        let (k, v) = sorted[start];
+                        nodes.push(TrieState::Leaf(k, v));
+                        continue;
+                    }
 
-                while let Some(spec) = spec_queue.pop_front() {
-                    debug_assert_eq!(spec.index, nodes.len());
-                    let (state, next_specs) = TrieState::<'_, _, $int_type>::new(
-                        spec,
-                        next_index,
-                        &masks.0,
-                        &sorted,
-                    );
+                    let mut child_idx = start;
+                    let prefix_match = if sorted[start].0.len() == prefix_len {
+                        child_idx += 1;
+                        Some(sorted[start])
+                    } else {
+                        None
+                    };
 
-                    next_index += next_specs.len();
-                    spec_queue.extend(next_specs);
+                    if child_idx == end {
+                        let (k, v) = prefix_match.unwrap();
+                        nodes.push(TrieState::Leaf(k, v));
+                        continue;
+                    }
+
+                    let edge_start = next_index;
+                    let mut mask = <$int_type>::default();
+                    let next_prefix_len = prefix_len + 1;
+
+                    while child_idx < end {
+                        let c = sorted[child_idx].0[prefix_len];
+                        let run_end = if end - child_idx <= 16 {
+                            let mut j = child_idx + 1;
+                            while j < end && sorted[j].0[prefix_len] == c {
+                                j += 1;
+                            }
+                            j
+                        } else {
+                            child_idx
+                                + 1
+                                + sorted[child_idx + 1..end]
+                                    .partition_point(|&(k, _)| k[prefix_len] == c)
+                        };
+
+                        mask |= masks.0[c as usize];
+                        spec_queue.push_back(RangeSpec {
+                            start: child_idx,
+                            end: run_end,
+                            prefix_len: next_prefix_len,
+                        });
+                        next_index += 1;
+                        child_idx = run_end;
+                    }
+
+                    let search_node = SearchNode { mask, edge_start };
+                    let state = match prefix_match {
+                        Some((key, value)) => {
+                            TrieState::SearchOrLeaf(key, value, search_node)
+                        }
+                        None => TrieState::Search(search_node),
+                    };
                     nodes.push(state);
                 }
 
@@ -727,102 +826,18 @@ macro_rules! trie_impls {
             }
         }
 
-
-        impl <'a, T> TrieState<'a, T, $int_type> where T: 'a + Copy {
-            fn new(
-                spec: StateSpec<'a>,
-                edge_start: usize,
-                byte_masks: &[$int_type; 256],
-                sorted: &BTreeMap<&'a [u8], T>,
-            ) -> (Self, Vec<StateSpec<'a>>) {
-                let StateSpec { prefix, .. } = spec;
-
-                let prefix_len = prefix.len();
-                let next_prefix_len = prefix_len + 1;
-
-                let mut prefix_match = None;
-                let mut children_seen = 0;
-                let mut last_seen = None;
-
-                let next_states_paired = sorted
-                    .range(RangeFrom { start: prefix })
-                    .take_while(|(key, _)| key.starts_with(prefix))
-                    .filter_map(|(key, val)| {
-                        children_seen += 1;
-                        last_seen = Some((key, *val));
-
-                        if *key == prefix {
-                            prefix_match = Some((key, *val));
-                            None
-                        } else {
-                            // Safety: The byte at prefix_len must exist otherwise we
-                            // would have ended up in the other branch of this statement
-                            let next_c = key.get(prefix_len).unwrap();
-                            let next_prefix = &key[..next_prefix_len];
-
-                            Some((
-                                *next_c,
-                                StateSpec {
-                                    prefix: next_prefix,
-                                    index: 0,
-                                },
-                            ))
-                        }
-                    })
-                    .collect::<BTreeMap<_, _>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-
-                // Safety: last_seen will be present because we saw at least one
-                //         entry must be present for this function to be called
-                let (last_k, last_v) = last_seen.unwrap();
-
-                if children_seen == 1 {
-                    return (TrieState::Leaf(last_k, last_v), vec![]);
-                }
-
-                // No next_states means we hit a leaf node
-                if next_states_paired.is_empty() {
-                    return (TrieState::Leaf(last_k, last_v), vec![], );
-                }
-
-                let mut mask = Default::default();
-
-                // Update the index for the next state now that we have ordered by
-                let next_state_specs = next_states_paired
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (c, mut next_state))| {
-                        let next_node = edge_start + i;
-                        next_state.index = next_node;
-                        mask |= byte_masks[c as usize];
-                        next_state
-                    })
-                    .collect();
-
-                let search_node = SearchNode { mask, edge_start };
-                let state = match prefix_match {
-                    Some((key, value)) => {
-                        TrieState::SearchOrLeaf(key, value, search_node)
-                    }
-                    _ => TrieState::Search(search_node),
-                };
-
-                (state, next_state_specs)
-            }
-        }
-
         impl MasksByByteSized<$int_type> {
-            fn new(used_bytes: BTreeSet<u8>) -> Self {
+            fn new(used_bytes: &[bool; 256]) -> Self {
                 let mut mask = Default::default();
                 mask += 1;
 
                 let mut byte_masks = [Default::default(); 256];
 
-                for c in used_bytes.into_iter() {
-                    byte_masks[c as usize] = mask;
-                    mask <<= 1;
-
+                for (c, &present) in used_bytes.iter().enumerate() {
+                    if present {
+                        byte_masks[c] = mask;
+                        mask <<= 1;
+                    }
                 }
 
                 Self(byte_masks)
@@ -898,9 +913,43 @@ trie_impls! {u8, u16, u32, u64, u128, U256}
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeSet;
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn test_duplicate_keys_last_wins() {
+        let trie = TrieHard::new(vec![
+            (b"alpha" as &[u8], 1),
+            (b"beta", 2),
+            (b"alpha", 3),
+            (b"alphabet", 4),
+            (b"alpha", 5),
+        ]);
+        assert_eq!(trie.get("alpha"), Some(5));
+        assert_eq!(trie.get("beta"), Some(2));
+        assert_eq!(trie.get("alphabet"), Some(4));
+        assert_eq!(trie.ancestor("alphab"), Some((b"alpha".as_slice(), 5)));
+    }
+
+    #[test]
+    fn test_u256_lookup_and_ancestor() {
+        let keys: Vec<[u8; 2]> =
+            (0u8..=255).map(|b| [b, b.wrapping_add(1)]).collect();
+        let pairs: Vec<(&[u8], u8)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_slice(), i as u8))
+            .collect();
+        let trie = TrieHard::new(pairs);
+        assert!(matches!(trie, TrieHard::U256(_)));
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(trie.get(k), Some(i as u8));
+            let ext = [k[0], k[1], 42];
+            assert_eq!(trie.ancestor(ext), Some((k.as_slice(), i as u8)));
+        }
+    }
 
     #[test]
     fn test_trivial() {

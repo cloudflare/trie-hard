@@ -23,28 +23,66 @@ use core::{
 pub struct U256([u64; 4]);
 
 impl U256 {
+    #[inline]
     pub fn count_ones(&self) -> u32 {
-        self.0.iter().cloned().map(u64::count_ones).sum()
+        self.0[0].count_ones()
+            + self.0[1].count_ones()
+            + self.0[2].count_ones()
+            + self.0[3].count_ones()
+    }
+
+    #[inline]
+    pub(crate) fn rank_if_present(self, c_mask: Self) -> Option<usize> {
+        let [s0, s1, s2, s3] = self.0;
+        let [c0, c1, c2, c3] = c_mask.0;
+        if (s0 & c0) != 0 {
+            Some((s0 & c0.wrapping_sub(1)).count_ones() as usize)
+        } else if (s1 & c1) != 0 {
+            Some(
+                (s0.count_ones() + (s1 & c1.wrapping_sub(1)).count_ones())
+                    as usize,
+            )
+        } else if (s2 & c2) != 0 {
+            Some(
+                (s0.count_ones()
+                    + s1.count_ones()
+                    + (s2 & c2.wrapping_sub(1)).count_ones())
+                    as usize,
+            )
+        } else if (s3 & c3) != 0 {
+            Some(
+                (s0.count_ones()
+                    + s1.count_ones()
+                    + s2.count_ones()
+                    + (s3 & c3.wrapping_sub(1)).count_ones())
+                    as usize,
+            )
+        } else {
+            None
+        }
     }
 }
 
 impl BitAnd for U256 {
     type Output = Self;
-    fn bitand(mut self, rhs: Self) -> Self::Output {
-        self.0
-            .iter_mut()
-            .zip(rhs.0.iter())
-            .for_each(|(l, r)| *l &= *r);
-        self
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self([
+            self.0[0] & rhs.0[0],
+            self.0[1] & rhs.0[1],
+            self.0[2] & rhs.0[2],
+            self.0[3] & rhs.0[3],
+        ])
     }
 }
 
 impl BitOrAssign for U256 {
+    #[inline]
     fn bitor_assign(&mut self, rhs: Self) {
-        self.0
-            .iter_mut()
-            .zip(rhs.0.iter())
-            .for_each(|(l, r)| *l |= r);
+        self.0[0] |= rhs.0[0];
+        self.0[1] |= rhs.0[1];
+        self.0[2] |= rhs.0[2];
+        self.0[3] |= rhs.0[3];
     }
 }
 
